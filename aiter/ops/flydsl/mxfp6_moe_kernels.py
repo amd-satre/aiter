@@ -86,6 +86,8 @@ def _get_compiled_gemm(
     WARM,
     BN_SLAB,
     HALF_TILES,
+    SWIGLU_ALPHA,
+    SWIGLU_LIMIT,
     dev,
 ):
     return _gemm.compile_mxfp6_moe_gemm(
@@ -105,6 +107,8 @@ def _get_compiled_gemm(
         WARM=WARM,
         BN_SLAB=BN_SLAB,
         HALF_TILES=HALF_TILES,
+        SWIGLU_ALPHA=SWIGLU_ALPHA,
+        SWIGLU_LIMIT=SWIGLU_LIMIT,
     )
 
 
@@ -267,6 +271,8 @@ def _launch_gemm(
     stage1,
     config,
     h_layout,
+    swiglu_alpha=0.0,
+    swiglu_limit=0.0,
 ):
     """Launch one grouped GEMM: stage 1 (epilogue "swiglu_q" on gathered rows) or
     stage 2 ("store" on the routed rows). Raises ValueError before anything is
@@ -340,6 +346,8 @@ def _launch_gemm(
         config.warm,
         bns,
         int(config.half_tiles),
+        float(swiglu_alpha) if stage1 else 0.0,
+        float(swiglu_limit) if stage1 else 0.0,
         dev,
     )
     if pad:
@@ -382,6 +390,8 @@ def flydsl_mxfp6_moe_stage1(
     w_fmt: str,
     config: Mxfp6StageConfig,
     h_layout: str = "tile_step",
+    swiglu_alpha: float = 0.0,
+    swiglu_limit: float = 0.0,
 ):
     """Stage 1: h = SwiGLU(x[ridx] @ W1^T) per routed row, MX-quantized to a_fmt in
     the epilogue, into h_rows / h_scales in stage 2's activation layout.
@@ -417,6 +427,8 @@ def flydsl_mxfp6_moe_stage1(
         stage1=True,
         config=config,
         h_layout=h_layout,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
     )
 
 

@@ -52,7 +52,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from .act import sigmoid_batch
+from .act import clamp_gate_up, sigmoid_batch
 from .mxfp4_gemm_common import _lds_ptr3
 from .mxfp6_moe_aux import (
     _i64,
@@ -195,6 +195,8 @@ def compile_mxfp6_moe_gemm(
     WARM: int = 0,
     BN_SLAB: int = 0,
     HALF_TILES: int = 0,
+    SWIGLU_ALPHA: float = 0.0,
+    SWIGLU_LIMIT: float = 0.0,
 ):
     """One grouped-GEMM kernel and its launcher. Block tile BM x BN = 16*FM*WGM x
     16*FN*WGN on WGM x WGN waves, an NSTAGE-deep LDS ring, GM m-tiles per tile group.
@@ -215,6 +217,9 @@ def compile_mxfp6_moe_gemm(
     abits = BITS[a_fmt]
     # the SwiGLU epilogue: N/2 output columns (B N-fragments gate / up interleaved)
     SWI = epi == "swiglu_q"
+    # SwiGLU-OAI epilogue (gpt-oss / MiniMax-M3 "swigluoai"): gate <= limit, |up| <= limit,
+    # h = (up + 1) * gate * sigmoid(alpha * gate); SWIGLU_LIMIT == 0 keeps silu(gate) * up
+    OAI = SWI and SWIGLU_LIMIT > 0.0
     # this kernel reads its A tile-step-major
     A_TILE_STEP = bool(H_TILE_STEP) and epi == "store"
     if (
@@ -430,6 +435,7 @@ def compile_mxfp6_moe_gemm(
         + ("_aal" if ALT_HALVES else "")
         + (f"_bs{BN_SLAB}" if BN_SLAB != BN_ else "")
         + ("_ht" if HALF_TILES else "")
+        + (f"_oai{SWIGLU_ALPHA:g}_{SWIGLU_LIMIT:g}".replace(".", "p") if OAI else "")
     )
     GX = N // BN_
     # the expert weight stream is read once per call: non-temporal B and B-scale DMAs
@@ -1102,11 +1108,25 @@ def compile_mxfp6_moe_gemm(
                 # sign is v < 0), the hardware convert keeps the sign bit. Not covered:
                 # a negative product that underflows to -0.0 in bf16 (|h| < 2^-134)
                 # keeps the -0 code; the same value, the same final output bits
-                sig = sigmoid_batch(gs)
-                hs = [
-                    fx.fma(gs[i] * sig[i], us[i], fx.Float32(0.0))
-                    for i in range(len(gs))
-                ]
+                if const_expr(OAI):
+                    cl = [
+                        clamp_gate_up(gs[i], us[i], fx.Float32(-SWIGLU_LIMIT))
+                        for i in range(len(gs))
+                    ]
+                    gc = [c[0] for c in cl]
+                    sig = sigmoid_batch(gc, alpha=SWIGLU_ALPHA)
+                    hs = [
+                        fx.fma(
+                            gc[i] * sig[i], cl[i][1] + fx.Float32(1.0), fx.Float32(0.0)
+                        )
+                        for i in range(len(gs))
+                    ]
+                else:
+                    sig = sigmoid_batch(gs)
+                    hs = [
+                        fx.fma(gs[i] * sig[i], us[i], fx.Float32(0.0))
+                        for i in range(len(gs))
+                    ]
                 rl = _at(TILE_ROWS, wm, mi, r)
                 for p in range_constexpr(FN // 2):
                     pk = fx.Vector.from_elements(

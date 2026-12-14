@@ -389,8 +389,14 @@ def flydsl_mxfp6_moe(
     topk_ids: torch.Tensor,
     *,
     config: Mxfp6MoeConfig | None = None,
+    swiglu_alpha: float = 0.0,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     """The routed-expert sum of one MoE layer (no shared expert, no routed scaling).
+
+    swiglu_limit > 0 selects the SwiGLU-OAI activation (gpt-oss / MiniMax-M3 "swigluoai"):
+    h = (clamp(up, +-limit) + 1) * min(gate, limit) * sigmoid(alpha * min(gate, limit)),
+    with alpha = swiglu_alpha; 0 keeps silu(gate) * up.
 
     Args:
         hidden_states: contiguous bf16 [T, H].
@@ -439,6 +445,8 @@ def flydsl_mxfp6_moe(
             cells.get("h_layout", ""),
             cells.get("kernelName1", ""),
             cells.get("kernelName2", ""),
+            float(swiglu_alpha),
+            float(swiglu_limit),
         )
     x = hidden_states
     _check_call(x, weights, topk_weight, topk_ids, config)
@@ -498,6 +506,8 @@ def flydsl_mxfp6_moe(
         w_fmt=wf,
         config=config.stage1,
         h_layout=config.h_layout,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
     )
     o = torch.empty(M, H, dtype=torch.bfloat16, device=x.device)
     flydsl_mxfp6_moe_stage2(
@@ -539,6 +549,8 @@ def flydsl_mxfp6_moe_(
     h_layout: str = "",
     kernel1: str = "",
     kernel2: str = "",
+    swiglu_alpha: float = 0.0,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     """flydsl_mxfp6_moe as the aiter custom op torch.compile records: the layer as
     its four tensors and formats, the config as the cells of a tuned row that names
@@ -555,7 +567,13 @@ def flydsl_mxfp6_moe_(
         )
     weights = _layer(w1_frags, w2_frags, w1_scales, w2_scales, a_fmt, w_fmt)
     return flydsl_mxfp6_moe(
-        hidden_states, weights, topk_weight, topk_ids, config=config
+        hidden_states,
+        weights,
+        topk_weight,
+        topk_ids,
+        config=config,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_limit=swiglu_limit,
     )
 
 
