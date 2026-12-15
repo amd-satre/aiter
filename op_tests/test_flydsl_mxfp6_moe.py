@@ -140,7 +140,12 @@ TIMING = {"use_cuda_event": True}
 # torch references (not timed)
 # ---------------------------------------------------------------------------------
 # OCP MX element formats: largest value, mantissa bits, smallest normal exponent
-MX_GRIDS = {"e2m3": (7.5, 3, 0), "e3m2": (28.0, 2, -2), "e4m3": (448.0, 3, -6)}
+MX_GRIDS = {
+    "e2m3": (7.5, 3, 0),
+    "e3m2": (28.0, 2, -2),
+    "e4m3": (448.0, 3, -6),
+    "e2m1": (6.0, 1, 0),  # MXFP4 weights: the tuned rows of the MiniMax E2M1 shape
+}
 
 
 def ref_quant_dequant(x, fmt):
