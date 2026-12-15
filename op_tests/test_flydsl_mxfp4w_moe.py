@@ -111,7 +111,9 @@ def ref_act(h, inter, act):
         return torch.nn.functional.silu(g) * u
     g = g.clamp(max=SWIGLUOAI["limit"])
     u = u.clamp(-SWIGLUOAI["limit"], SWIGLUOAI["limit"])
-    return g * torch.sigmoid(g * SWIGLUOAI["alpha"]) * (u + 1.0)
+    # the kernel's sigmoid (kernels/act.py): exp2(g * fp32(-alpha * log2 e)), 1 / (1 + e)
+    c = torch.tensor(-SWIGLUOAI["alpha"] * 1.4426950408889634, dtype=torch.float32)
+    return g * (1.0 / (1.0 + torch.exp2(g * c))) * (u + 1.0)
 
 
 def act_kwargs(act):
