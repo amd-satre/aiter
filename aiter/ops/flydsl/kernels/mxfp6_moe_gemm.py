@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL grouped GEMM for the MXFP6 MoE on gfx950: MXFP6 weights (W6, E2M3 / E3M2) x
+"""FlyDSL grouped GEMM for the MXFP6 MoE on gfx950: MXFP6 (W6, E2M3 / E3M2) or MXFP4 (W4, E2M1) weights x
 MXFP6 or MXFP8 activations (A6 / A8), E8M0 scale per 32 along K,
 V_MFMA_SCALE_F32_16X16X128_F8F6F4.
 
@@ -64,6 +64,10 @@ from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 FMT_ELEM = {"e4m3": fx.Float8E4M3FN, "e2m3": fx.Float6E2M3FN, "e3m2": fx.Float6E3M2FN}
 BITS = {"e4m3": 8, "e2m3": 6, "e3m2": 6}
+# B operand (weights): the A formats' 6-bit ones, and MXFP4 (E2M1: 32 elements = 16 B =
+# 4 dwords per lane, 1024-B fragments, instead of 6 dwords, 1536 B)
+B_FMT_ELEM = {"e2m3": fx.Float6E2M3FN, "e3m2": fx.Float6E3M2FN, "e2m1": fx.Float4E2M1FN}
+B_BITS = {"e2m3": 6, "e3m2": 6, "e2m1": 4}
 
 
 def _v(x):  # i32 MLIR value, the raw DMA's operand form
@@ -274,7 +278,10 @@ def compile_mxfp6_moe_gemm(
     ASTEP = BM_ * RB if A_TILE_STEP else (128 if PAD_A else RB)
 
     # ---- B: slabs ----
-    b_frag_bytes = 1536
+    # B lane bytes per K step: 24 (6-bit), 16 (E2M1); a fragment = 64 lanes
+    bbits = B_BITS[b_fmt]
+    b_lane_bytes = 32 * bbits // 8
+    b_frag_bytes = 64 * b_lane_bytes
     b_expert_bytes = (N // 16) * KS * b_frag_bytes
     bs_expert_bytes = (N // 16) * KQ * 64 * 4
     BF = BN_ // 16
@@ -639,7 +646,7 @@ def compile_mxfp6_moe_gemm(
             # a stage's A part: [row][16-B piece][8-B half]
             A_PART = _c_order(BM_, PPR, 2)
             # its B part: [wave column][fragment][lane][8 B]
-            B_PART = _c_order(WGN, FN, 64, 3)
+            B_PART = _c_order(WGN, FN, 64, b_lane_bytes // 8)
             # a scale slot's parts, dwords
             A_SCALES, B_SCALES = _c_order(BM_, 4), _c_order(WGN, FN, 64)
             row0 = _at(TILE_ROWS, wm, 0, r)  # this lane's row in fragment 0
@@ -687,7 +694,7 @@ def compile_mxfp6_moe_gemm(
             b_lds = [
                 [
                     b_lds0 + fx.Int32(A_BYTES // 8 + _at(B_PART, 0, ni, 0, p))
-                    for p in range_constexpr(3)
+                    for p in range_constexpr(b_lane_bytes // 8)
                 ]
                 for ni in range_constexpr(FN)
             ]
@@ -867,7 +874,15 @@ def compile_mxfp6_moe_gemm(
 
             def b_frag(cur, ni):
                 """B fragment ni of the stage at cur: 24 B per lane, three
-                ds_read_b64."""
+                ds_read_b64 (E2M1: 16 B, one ds_read_b128: 16-lane phases of
+                consecutive 16-B lane pieces are conflict-free)."""
+                if const_expr(bbits == 4):
+                    rocdl.sched_barrier(_SEP)
+                    hv = _lds_load_b128(lds_i32, cur + b_lds[ni][0])
+                    rocdl.sched_barrier(_SEP)
+                    return fx.Vector.from_elements(
+                        [fx.Int64(hv[0]), fx.Int64(hv[1])], fx.Int64
+                    ).bitcast(fx.Int32)
                 vals = []
                 for q in b_lds[ni]:
                     rocdl.sched_barrier(_SEP)
@@ -901,7 +916,7 @@ def compile_mxfp6_moe_gemm(
                         16,
                         16,
                         128,
-                        FMT_ELEM[b_fmt],
+                        B_FMT_ELEM[b_fmt],
                         FMT_ELEM[a_fmt],
                         opsel_a=jj,
                         opsel_b=jj,
@@ -926,7 +941,7 @@ def compile_mxfp6_moe_gemm(
                 fx.gemm(
                     mma_atoms[j],
                     cf,
-                    _frag(bv, 6),
+                    _frag(bv, b_lane_bytes // 4),
                     _frag(av, abits),
                     cf,
                     scale_a=sc[1][ni],
