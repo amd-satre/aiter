@@ -27,7 +27,8 @@ Storage formats (K = reduction dim, KS = K/128 steps, KQ = ceil(KS/4)):
   A scales: [R, KQ, 4] int32, byte j of dword (row, q, b) = E8M0 of block
       4*(4q+j)+b.
   "B" weights (FP6, preshuffled): [E, N/BN, KS, BN/16, 64 lanes, 24 B], each
-      fragment 1536 contiguous bytes; the N-fragment order is optionally gate/up
+      fragment 1536 contiguous bytes (FP4 / E2M1: 16 B per lane, 1024 B; packed
+      weights [..., K / 2], element 2i in the low nibble); the N-fragment order is optionally gate/up
       interleaved for the SwiGLU epilogue.
   B scales: [E, N/16, KQ, 64] int32, byte j of lane (16b + r) = block 4*(4q+j)+b of
       row r.
@@ -44,6 +45,14 @@ FORMATS = {
     "e3m2": (28.0, 2, 3, 6),
     "e4m3": (448.0, 3, 7, 8),
 }
+# weight-only element formats (not an activation format: not in FORMATS). E2M1 = MXFP4:
+# grid {0, .5, 1, 1.5, 2, 3, 4, 6}; same scale rule as aiter's per_1x32_f4_quant default
+# (RoundUp, ceil_pow2(amax / 6)) and round-half-even onto the grid (f32_to_mxfp4)
+W_ONLY_FORMATS = {"e2m1": (6.0, 1, 1, 4)}
+# bytes of one preshuffled B fragment (16 rows x 128 K = 64 lanes x 32 elements)
+FRAG_BYTES = {"e2m3": 1536, "e3m2": 1536, "e2m1": 1024}
+# bytes of one lane's 32 K elements
+LANE_BYTES = {f: b // 64 for f, b in FRAG_BYTES.items()}
 
 
 def quant_mx(x: torch.Tensor, fmt: str = "e2m3"):
@@ -52,7 +61,7 @@ def quant_mx(x: torch.Tensor, fmt: str = "e2m3"):
 
     Scale 2^ceil(log2(amax / max)), round-half-even onto the grid, clamp; done in fp32.
     """
-    vmax, mbits, bias, nbits = FORMATS[fmt]
+    vmax, mbits, bias, nbits = FORMATS[fmt] if fmt in FORMATS else W_ONLY_FORMATS[fmt]
     k = x.shape[-1]
     b = x.float().reshape(*x.shape[:-1], k // BLOCK, BLOCK)
     amax = b.abs().amax(-1, keepdim=True)
@@ -87,6 +96,23 @@ def pack6(codes: torch.Tensor) -> torch.Tensor:
     return out.to(torch.uint8).reshape(*codes.shape[:-1], codes.shape[-1] * 3 // 4)
 
 
+def pack4(codes: torch.Tensor) -> torch.Tensor:
+    """uint8 4-bit codes [..., K] -> packed bytes [..., K/2]: element 2i in the low
+    nibble, 2i+1 in the high one (the amd-quark / aiter fp4x2 packing)."""
+    c = codes.to(torch.uint8).reshape(*codes.shape[:-1], -1, 2)
+    return (c[..., 0] | (c[..., 1] << 4)).to(torch.uint8)
+
+
+def pack_w(codes: torch.Tensor, fmt: str) -> torch.Tensor:
+    """Codes [..., K] of a weight format -> its packed bytes (pack6 / pack4)."""
+    return pack4(codes) if fmt == "e2m1" else pack6(codes)
+
+
+def packed_bytes(K: int, fmt: str) -> int:
+    """Bytes of K packed elements of a weight format (6-bit: 3 per 4; 4-bit: 1 per 2)."""
+    return K // 2 if fmt == "e2m1" else K * 3 // 4
+
+
 def kq(K: int) -> int:
     """Scale quads of a K: four 128-wide K steps share one scale dword."""
     return (K // 128 + 3) // 4
@@ -97,14 +123,18 @@ def preshuffle_b_packed(
     sexp: torch.Tensor,
     interleave_gate_up: bool = False,
     bn: int | None = None,
+    w_fmt: str = "e2m3",
 ):
     """Packed weights [E, N, K*3/4] (pack6 of the 6-bit codes) and scales
     [E, N, K/32] -> (frags uint8, scales int32).
 
     interleave_gate_up: N = 2*I with gate rows first; reorder 16-row fragments as
-    gate0, up0, gate1, up1, ... so a wave's fragment pair (2p, 2p+1) is (gate, up)."""
+    gate0, up0, gate1, up1, ... so a wave's fragment pair (2p, 2p+1) is (gate, up).
+    w_fmt "e2m1": packed is [E, N, K/2] (pack4) and a lane's 32 elements are 16 bytes
+    (fragments of 1024 B), else 24 bytes (1536 B)."""
     E, N, KB = packed.shape
-    K = KB * 4 // 3
+    LB = LANE_BYTES[w_fmt]
+    K = KB * 2 if w_fmt == "e2m1" else KB * 4 // 3
     KS, KQ = K // 128, kq(K)
     if interleave_gate_up:
         I = N // 2
@@ -114,13 +144,13 @@ def preshuffle_b_packed(
         gs = sexp[:, :I].reshape(E, I // 16, 16, -1)
         us = sexp[:, I:].reshape(E, I // 16, 16, -1)
         sexp = torch.stack([gs, us], 2).reshape(E, N, -1)
-    p = packed.reshape(E, N // 16, 16, KS, 4, 24)
+    p = packed.reshape(E, N // 16, 16, KS, 4, LB)
     p = p.permute(0, 1, 3, 4, 2, 5).contiguous()
-    frags = p.reshape(E, N // 16, KS, 64 * 24)
+    frags = p.reshape(E, N // 16, KS, 64 * LB)
     if bn is not None:
-        # N-block-major [E, N/bn, KS, bn/16, 1536]: a block's fragments for one K step
+        # N-block-major [E, N/bn, KS, bn/16, FRAG_BYTES]: a block's fragments for one K step
         # are contiguous
-        frags = frags.reshape(E, N // bn, bn // 16, KS, 64 * 24)
+        frags = frags.reshape(E, N // bn, bn // 16, KS, 64 * LB)
         frags = frags.permute(0, 1, 3, 2, 4).contiguous()
     s = torch.full((E, N, KQ * 4, 4), 127, dtype=torch.uint8, device=packed.device)
     s[:, :, :KS, :] = sexp.reshape(E, N, KS, 4)  # [E, n, step, b]

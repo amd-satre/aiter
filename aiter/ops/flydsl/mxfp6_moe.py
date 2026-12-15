@@ -5,7 +5,8 @@
 
     y[t] = sum_j w[t, j] * W2[e_tj] @ (silu(W1g[e_tj] @ x[t]) * (W1u[e_tj] @ x[t]))
 
-Weights MXFP6 (E2M3 or E3M2); activations MXFP6 (A6W6: E2M3 or E3M2) or MXFP8 E4M3
+Weights MXFP6 (E2M3 or E3M2) or MXFP4 (E2M1: 16 instead of 24 bytes per lane and K
+block); activations MXFP6 (A6W6: E2M3 or E3M2) or MXFP8 E4M3
 (A8W6); E8M0 scale per 32 along K. E2M3 quantization is bitwise identical to the usual
 reference (scale 2^ceil(log2(amax / 7.5)), round-half-even onto the grid, clamp).
 
@@ -68,7 +69,7 @@ __all__ = [
 ]
 
 SUPPORTED_GFX = ("gfx950",)  # scaled F8F6F4 MFMA + 160 KiB LDS
-_W_FMTS = ("e2m3", "e3m2")
+_W_FMTS = ("e2m3", "e3m2", "e2m1")
 _ID_DTYPES = (torch.int32, torch.int64)
 
 
@@ -110,7 +111,7 @@ def _check_layer(w: Mxfp6MoeWeights) -> None:
     tensors = (w.w1_frags, w.w1_scales, w.w2_frags, w.w2_scales)
     ok = E > 0 and H > 0 and I > 0 and H % 128 == 0 and I % 128 == 0
     if ok:
-        shapes, bn1, bn2 = _layer_shapes(E, H, I, w.a_fmt)
+        shapes, bn1, bn2 = _layer_shapes(E, H, I, w.a_fmt, w.w_fmt)
         ok = (
             tuple(t.shape for t in tensors) == shapes
             and (w.slab_n1, w.slab_n2) == (bn1, bn2)
@@ -131,14 +132,15 @@ def _check_layer(w: Mxfp6MoeWeights) -> None:
         )
 
 
-def _layer_shapes(E: int, H: int, I: int, a_fmt: str):
+def _layer_shapes(E: int, H: int, I: int, a_fmt: str, w_fmt: str = "e2m3"):
     """(shapes of w1_frags, w1_scales, w2_frags, w2_scales; slab_n1, slab_n2) of a
     prepared layer."""
     bn1, bn2 = stage_bn(2 * I, a_fmt), stage_bn(H, a_fmt)
+    fb = q.FRAG_BYTES[w_fmt]  # bytes of a fragment: 1536 (6-bit weights), 1024 (E2M1)
     shapes = (
-        (E, 2 * I // bn1, H // 128, bn1 // 16, 64 * 24),
+        (E, 2 * I // bn1, H // 128, bn1 // 16, fb),
         (E, 2 * I // 16, q.kq(H), 64),
-        (E, H // bn2, I // 128, bn2 // 16, 64 * 24),
+        (E, H // bn2, I // 128, bn2 // 16, fb),
         (E, H // 16, q.kq(I), 64),
     )
     return shapes, bn1, bn2
@@ -153,14 +155,14 @@ def _check_formats(a_fmt: str, w_fmt: str) -> None:
     if a_fmt not in q.FORMATS or w_fmt not in _W_FMTS:
         raise ValueError(
             f"a_fmt {a_fmt!r} must be one of {tuple(q.FORMATS)}, w_fmt {w_fmt!r} "
-            "'e2m3' or 'e3m2'"
+            "'e2m3', 'e3m2' or 'e2m1'"
         )
 
 
 def _prepared_layer(E, H, I, a_fmt, w_fmt, dev, packed) -> Mxfp6MoeWeights:
     """The layer of packed(stage, e) -> (bytes [1, N, K*3/4], scales [1, N, K/32]):
     the packed MX weights of expert e of stage 0 (W1, gate rows first) or 1 (W2)."""
-    shapes, bn1, bn2 = _layer_shapes(E, H, I, a_fmt)
+    shapes, bn1, bn2 = _layer_shapes(E, H, I, a_fmt, w_fmt)
     b1 = torch.empty(shapes[0], dtype=torch.uint8, device=dev)
     s1 = torch.empty(shapes[1], dtype=torch.int32, device=dev)
     b2 = torch.empty(shapes[2], dtype=torch.uint8, device=dev)
@@ -168,9 +170,11 @@ def _prepared_layer(E, H, I, a_fmt, w_fmt, dev, packed) -> Mxfp6MoeWeights:
     # per expert: the working copies of all experts do not fit
     for e in range(E):
         b1[e : e + 1], s1[e : e + 1] = q.preshuffle_b_packed(
-            *packed(0, e), interleave_gate_up=True, bn=bn1
+            *packed(0, e), interleave_gate_up=True, bn=bn1, w_fmt=w_fmt
         )
-        b2[e : e + 1], s2[e : e + 1] = q.preshuffle_b_packed(*packed(1, e), bn=bn2)
+        b2[e : e + 1], s2[e : e + 1] = q.preshuffle_b_packed(
+            *packed(1, e), bn=bn2, w_fmt=w_fmt
+        )
     return Mxfp6MoeWeights(
         experts=E,
         model_dim=H,
@@ -201,7 +205,10 @@ def prepare_mxfp6_moe_weights(
         w2: float [E, H, I], on the w1 device.
         a_fmt: "e2m3" or "e3m2" (A6W6), or "e4m3" (A8W6). The weights are grouped for
             the kernels of this activation format, so it is fixed per prepared layer.
-        w_fmt: "e2m3" or "e3m2".
+        w_fmt: "e2m3" or "e3m2" (MXFP6), or "e2m1" (MXFP4: 16 B instead of 24 B per
+            lane and K block). E2M1 follows aiter's per_1x32_f4_quant default: scale
+            2^ceil(log2(amax / 6)) (RoundUp), round-half-even onto {0, .5, 1, 1.5, 2,
+            3, 4, 6}.
 
     Raises:
         ValueError: w1 / w2 not float tensors of these shapes on one device, with H
@@ -229,7 +236,7 @@ def prepare_mxfp6_moe_weights(
 
     def packed(stage, e):
         codes, scales = q.quant_mx((w1, w2)[stage][e : e + 1], w_fmt)
-        return q.pack6(codes), scales
+        return q.pack_w(codes, w_fmt), scales
 
     return _prepared_layer(E, H, I, a_fmt, w_fmt, w1.device, packed)
 
@@ -253,13 +260,14 @@ def prepare_mxfp6_moe_packed_weights(
         w1: uint8 [E, 2I, H * 3 / 4], gate rows first: the 6-bit codes of a row, four
             to three bytes, element j of the four at bits [6j, 6j + 6) of the 24
             (little-endian; mxfp6_moe_quant.pack6, and how amd-quark packs fp6_e2m3 /
-            fp6_e3m2).
+            fp6_e3m2). For w_fmt "e2m1": [E, 2I, H / 2], two 4-bit codes per byte, the
+            even element in the low nibble (pack4; amd-quark's / aiter's fp4x2).
         w1_scale: uint8 [E, 2I, H / 32]: the E8M0 scale (biased 127) of each 32
             elements of a row.
-        w2: uint8 [E, H, I * 3 / 4], packed as w1.
+        w2: uint8 [E, H, I * 3 / 4] (E2M1: I / 2), packed as w1.
         w2_scale: uint8 [E, H, I / 32].
         a_fmt: as prepare_mxfp6_moe_weights.
-        w_fmt: "e2m3" or "e3m2", the format the codes are in. The bytes do not say
+        w_fmt: "e2m3", "e3m2" or "e2m1", the format the codes are in. The bytes do not say
             it: codes of the other format are read as wrong weights, not refused.
 
     Raises:
@@ -274,16 +282,16 @@ def prepare_mxfp6_moe_packed_weights(
         shapes_ok = (
             min(E, H, I) > 0
             and not (N1 % 2 or H % 128 or I % 128)
-            and w1.shape[2] == H * 3 // 4
-            and w2.shape == (E, H, I * 3 // 4)
+            and w1.shape[2] == q.packed_bytes(H, w_fmt)
+            and w2.shape == (E, H, q.packed_bytes(I, w_fmt))
             and w1_scale.shape == (E, N1, H // q.BLOCK)
             and w2_scale.shape == (E, H, I // q.BLOCK)
         )
     if not shapes_ok:
         raise ValueError(
-            "w1 must be [E, 2I, H * 3 / 4], w1_scale [E, 2I, H / 32], w2 "
-            "[E, H, I * 3 / 4] and w2_scale [E, H, I / 32] with H and I multiples of "
-            "128, got " + ", ".join(str(tuple(t.shape)) for t in tensors)
+            "w1 must be [E, 2I, H * 3 / 4] (w_fmt e2m1: H / 2), w1_scale [E, 2I, H / "
+            "32], w2 [E, H, I * 3 / 4] (e2m1: I / 2) and w2_scale [E, H, I / 32] with "
+            f"H and I multiples of 128, for w_fmt {w_fmt!r}, got " + ", ".join(str(tuple(t.shape)) for t in tensors)
         )
     _check_experts(E)
     if any(t.dtype != torch.uint8 for t in tensors):
@@ -597,7 +605,7 @@ def _layer(w1, w2, w1_scale, w2_scale, a_fmt: str, w_fmt: str) -> Mxfp6MoeWeight
         )
     # the rest of the layer is checked when it is made (Mxfp6MoeWeights)
     E, H, I = w1.shape[0], 128 * w1.shape[2], 128 * w2.shape[2]
-    _, bn1, bn2 = _layer_shapes(E, H, I, a_fmt)
+    _, bn1, bn2 = _layer_shapes(E, H, I, a_fmt, w_fmt)
     return Mxfp6MoeWeights(
         experts=E,
         model_dim=H,

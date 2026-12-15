@@ -23,7 +23,7 @@ from .kernels import mxfp6_moe_gemm as _gemm
 from .kernels.moe_gather_reduce import MAX_GATHER_TOPK, build_moe_gather_reduce_module
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .mxfp6_moe_policy import H_LAYOUTS, Mxfp6StageConfig, route_tiles
-from .mxfp6_moe_quant import FORMATS, kq
+from .mxfp6_moe_quant import FORMATS, FRAG_BYTES, kq
 
 # entries (tokens x top-k) above which the router runs multi-block (histogram / scan /
 # scatter): one block has the fewest launches, multi-block is ~5x faster at 128k
@@ -293,13 +293,15 @@ def _launch_gemm(
     bns = 16 * b_frags.shape[3] if b_frags.dim() == 5 else 0
     if (
         not bns
+        or b_frags.shape[4] != FRAG_BYTES[b_fmt]
         or b_frags.shape[1] * bns != N
         or b_frags.shape[2] != K // 128
         or config.tile_n % bns
     ):
         raise ValueError(
-            "b_frags must be [E][N/BN][K/128][BN/16][1536] with BN dividing the "
-            f"{config.tile_n}-wide tile (N {N}, K {K}), got {tuple(b_frags.shape)}"
+            "b_frags must be [E][N/BN][K/128][BN/16][1536] (b_fmt e2m1: 1024) with "
+            f"BN dividing the {config.tile_n}-wide tile (N {N}, K {K}, b_fmt "
+            f"{b_fmt}), got {tuple(b_frags.shape)}"
         )
     # A rows and one expert's weights are addressed by 32-bit buffer offsets (descriptor
     # range 2^32 - 1, grouped-DMA bases up to 3 KB lower): past that they wrap and read

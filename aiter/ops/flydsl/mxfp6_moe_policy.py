@@ -337,6 +337,7 @@ def default_config(
 Q_DTYPE_NAMES = {
     "e2m3": "mxfp6_e2m3",
     "e3m2": "mxfp6_e3m2",
+    "e2m1": "torch.float4_e2m1fn_x2",
     "e4m3": "torch.float8_e4m3fn",
 }
 # the call every row describes: bf16 in and out, silu(gate) * up, MX scales per 32
@@ -414,10 +415,10 @@ def row_call(row) -> tuple[int, int, int, int, int, str, str]:
             raise ValueError(f"{column} {cell!r} is not {value!r}")
     formats = {name: fmt for fmt, name in Q_DTYPE_NAMES.items()}
     a_name, w_name = (str(row[c]).strip() for c in ("q_dtype_a", "q_dtype_w"))
-    if a_name not in formats or formats.get(w_name) not in ("e2m3", "e3m2"):
+    if formats.get(a_name) not in ("e2m3", "e3m2", "e4m3") or w_name not in formats:
         raise ValueError(
             f"q_dtype_a {a_name!r} / q_dtype_w {w_name!r}: activations are one of "
-            f"{sorted(formats)}, weights a mxfp6 one"
+            f"{sorted(formats)}, weights a mxfp6 one or mxfp4"
         )
     return (
         *(_int_cell(row[column]) for column in TUNED_KEYS[2:7]),
