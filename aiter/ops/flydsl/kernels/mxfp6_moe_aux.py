@@ -108,7 +108,16 @@ def _cvt_fp6(words, scale, fmt):
 
 
 def mx6_quant_store_hw(
-    words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
+    words,
+    fmt,
+    y_base,
+    y_row_off,
+    kb,
+    s_base,
+    s_row_off,
+    y_dw,
+    y_dw_t,
+    scale_store=_store_scale_byte,
 ):
     """One 32-element block held as 32 bf16 in 16 dwords (element 2k in the low half of
     word k), MX-quantized as mxfp6_moe_quant.quant_mx: scale byte 2^ceil(log2(amax /
@@ -116,7 +125,8 @@ def mx6_quant_store_hw(
     saturating) for a block without inf / NaN (mx6_nonfinite). An exactly -0.0 element
     keeps the sign bit (quant_mx gives it the +0 code). 8-bit codes go to the row at byte
     y_row_off, 6-bit ones to the dword offsets y_dw (the block's first 16 B) and y_dw_t
-    (its last 8 B)."""
+    (its last 8 B). scale_store(s_base, s_row_off, kb, sbyte) writes the scale byte
+    (default: the [R][KQ][4][4] h-scale layout)."""
     vmax = QFMT[fmt][0]
     amax = (_abs_max_bits(words) << fx.Int32(16)).bitcast(fx.Float32)
     # multiply by the rounded reciprocal instead of an IEEE divide (~11 VALU per block):
@@ -156,18 +166,27 @@ def mx6_quant_store_hw(
             fx.Int32,
             4,
         )
-        _store_scale_byte(s_base, s_row_off, kb, sbyte)
+        scale_store(s_base, s_row_off, kb, sbyte)
         return
     packed = _cvt_fp6(words, scale, fmt)
     y4 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=4, unit_stride=1)
     y2 = ptr_buf_tensor(y_base, fx.Int32, unit_elems=2, unit_stride=1)
     buf_copy_store(y4, y_dw, packed.shuffle(packed, [0, 1, 2, 3]), fx.Int32, 4)
     buf_copy_store(y2, y_dw_t, packed.shuffle(packed, [4, 5]), fx.Int32, 2)
-    _store_scale_byte(s_base, s_row_off, kb, sbyte)
+    scale_store(s_base, s_row_off, kb, sbyte)
 
 
 def mx6_quant_store_exact(
-    words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
+    words,
+    fmt,
+    y_base,
+    y_row_off,
+    kb,
+    s_base,
+    s_row_off,
+    y_dw,
+    y_dw_t,
+    scale_store=_store_scale_byte,
 ):
     """mx6_quant_store_hw's block by per-element bit arithmetic (the numerics of
     mxfp6_moe_quant.quant_mx), for blocks holding inf or NaN: there 2^-e is 0 (e clamps
@@ -251,7 +270,7 @@ def mx6_quant_store_exact(
         buf_copy_store(
             y2, y_dw_t, fx.Vector.from_elements(out[4:], fx.Int32), fx.Int32, 2
         )
-    _store_scale_byte(s_base, s_row_off, kb, sbyte)
+    scale_store(s_base, s_row_off, kb, sbyte)
 
 
 def compile_mxfp6_moe_quant_rows(K: int, fmt: str):
