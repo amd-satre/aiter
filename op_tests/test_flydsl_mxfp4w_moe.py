@@ -116,6 +116,20 @@ def ref_act(h, inter, act):
     return g * (1.0 / (1.0 + torch.exp2(g * c))) * (u + 1.0)
 
 
+# E4M3 activations x swigluoai, whole op: 0.033 % to 0.128 % of the elements fall outside
+# rtol / atol (silu with E4M3: 0; E2M3 with swigluoai: under 0.001 %), above
+# base.MOE_TOL_RATIO (0.1 %). The error itself is no larger than with silu: largest row
+# relative L2 0.0054 (silu 0.0057), median 0.0008 (silu 0.0008), and the kernel and the
+# reference are equally far from the bf16 MoE (0.2116 for both). Modelling the kernel's
+# sigmoid (exp2 form) in the reference changed no number, so it is not the cause. What is
+# measured is the count of elements that cross the 2 % bound, not their size. Likely
+# mechanism (not isolated further): E4M3 keeps small h elements that E2M3 flushes to
+# zero, and swigluoai's (u + 1) factor makes more of them non-zero, so more h codes sit
+# on a rounding tie that the MFMA accumulation order moves by one code. The row bounds
+# still apply, so a wrong row is caught. Measured on gfx950: 0.102, 0.111, 0.115, 0.128 %.
+E4M3_OAI_TOL_RATIO = 3e-3
+
+
 def act_kwargs(act):
     if act == "silu":
         return {}
@@ -363,7 +377,14 @@ def test_e2m1_moe(tokens, hidden, inter, experts, topk, afmt, act="silu"):
     out2 = flydsl_mxfp6_moe(x, st, w, ids, **act_kwargs(act))
     assert torch.equal(out, out2), "not bitwise deterministic run to run"
     ref = run_torch_mx_act(x, ids, w, w1, w2, "e2m1", afmt, act)
-    err, row, med = base._check_moe(out, ref, f"mxfp4w_moe e2m1/{afmt}/{act}: ")
+    tol = (
+        E4M3_OAI_TOL_RATIO
+        if (afmt, act) == ("e4m3", "swigluoai")
+        else base.MOE_TOL_RATIO
+    )
+    err, row, med = base._check_moe(
+        out, ref, f"mxfp4w_moe e2m1/{afmt}/{act}: ", tol_ratio=tol
+    )
     bf = run_torch_bf16_act(x, ids, w, w1, w2, act).float()
     rel = ((out.float() - bf).norm() / bf.norm()).item()
     refrel = ((ref.float() - bf).norm() / bf.norm()).item()

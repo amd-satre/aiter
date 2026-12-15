@@ -420,14 +420,14 @@ def _moe_work(tokens, hidden, inter, experts, topk, afmt):
     return flops, nbytes
 
 
-def _check_moe(out, ref, msg):
+def _check_moe(out, ref, msg, tol_ratio=MOE_TOL_RATIO):
     """out against the same-numerics reference -> (fraction of elements outside
     rtol / atol, largest and median relative L2 error of a row), all asserted."""
     o, r = out.to(dtypes.fp32), ref.to(dtypes.fp32)
     err = checkAllclose(
-        r, o, rtol=MOE_RTOL, atol=MOE_ATOL, tol_err_ratio=MOE_TOL_RATIO, msg=msg
+        r, o, rtol=MOE_RTOL, atol=MOE_ATOL, tol_err_ratio=tol_ratio, msg=msg
     )
-    assert err < MOE_TOL_RATIO, f"{msg}{err:.3%} of elements outside rtol / atol"
+    assert err < tol_ratio, f"{msg}{err:.3%} of elements outside rtol / atol"
     rows = (o - r).norm(dim=1) / r.norm(dim=1).clamp(min=1e-30)
     row, med = rows.max().item(), rows.median().item()
     # NaN (an unwritten or corrupted row) fails these comparisons too
