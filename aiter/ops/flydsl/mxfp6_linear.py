@@ -451,7 +451,10 @@ def _quant_a_mxscale(x: torch.Tensor, a_fmt: str, rows: int):
         from aiter import dtypes
         from aiter.ops.quant import per_1x32_mx_quant_hip
 
-        # one HIP kernel: fp8 codes [M, K] + shuffled scales [pad256(M), pad8(K/32)]
+        # one HIP kernel: fp8 codes [rows, K] + shuffled scales [pad256(rows), pad8(K/32)];
+        # the GEMM reads every row of its tiles, so the rows past M exist (zeros)
+        if rows != M:
+            x = F.pad(x, (0, 0, 0, rows - M))
         return per_1x32_mx_quant_hip(
             x, quant_dtype=dtypes.fp8, shuffle=True, scale_type=dtypes.fp8_e8m0
         )
