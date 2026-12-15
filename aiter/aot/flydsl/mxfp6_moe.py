@@ -14,6 +14,12 @@ and combine kernels as at inference; each is compiled into the cache instead. A
 row serves the call of exactly its token count, so one replay per row covers it;
 calls of other shapes run the heuristic's kernels and compile at their first call.
 
+The stage-1 kernel depends on the activation (silu, or SwiGLU-OAI with its alpha and
+limit), the tuned rows do not. Rows are replayed with silu; each ``--swiglu ALPHA,LIMIT``
+(or ``AITER_AOT_MXFP6_MOE_SWIGLU="ALPHA,LIMIT;..."``, which the build's replay reads)
+adds one more replay of every row with that SwiGLU-OAI activation, e.g. 1.702,7.0 for
+MiniMax-M3.
+
 aiter fixes some arch-dependent values at import (e.g. ``dtypes.fp8``), so like the
 MoE replay this one runs in a process of its own, started with ``GPU_ARCHS`` naming
 gfx950 and ``AITER_AOT_REPLAY=1``. It is skipped when ``GPU_ARCHS`` names targets
@@ -22,6 +28,9 @@ without gfx950.
 Usage:
     # Every row of the tuned MXFP6 MoE config
     python -m aiter.aot.flydsl.mxfp6_moe
+
+    # ... also with the MiniMax-M3 SwiGLU-OAI activation
+    python -m aiter.aot.flydsl.mxfp6_moe --swiglu 1.702,7.0
 
     # The rows of other tables, read as one table, as the runtime would
     python -m aiter.aot.flydsl.mxfp6_moe --csv /path/to/tuned_mxfp6_moe.csv
@@ -50,6 +59,20 @@ from aiter_worker_limits import adopt_legacy_max_jobs
 
 ARCH = "gfx950"
 _ENV = "AITER_CONFIG_MXFP6_MOE"
+_SWIGLU_ENV = "AITER_AOT_MXFP6_MOE_SWIGLU"
+
+
+def swiglu_variants() -> list[tuple[float, float]]:
+    """(alpha, limit) of each activation to replay: silu (0, 0), then those of
+    AITER_AOT_MXFP6_MOE_SWIGLU, "alpha,limit" pairs separated by ";"."""
+    variants = [(0.0, 0.0)]
+    for pair in filter(None, os.environ.get(_SWIGLU_ENV, "").split(";")):
+        alpha, limit = (float(v) for v in pair.split(","))
+        if limit <= 0.0:
+            raise SystemExit(f"{_SWIGLU_ENV}: limit must be > 0, got {pair!r}")
+        if (alpha, limit) not in variants:
+            variants.append((alpha, limit))
+    return variants
 
 
 def tuned_jobs() -> list[dict]:
@@ -62,22 +85,26 @@ def tuned_jobs() -> list[dict]:
     for gfx, cu_num, tokens, hidden, inter, experts, topk, a_fmt, w_fmt in rows:
         if gfx != ARCH:
             continue
-        jobs.append(
-            {
-                "kernel_name": (
-                    f"mxfp6_moe_t{tokens}_d{hidden}_i{inter}_e{experts}_k{topk}"
-                    f"_{a_fmt}_{w_fmt}"
-                ),
-                "cu_num": cu_num,
-                "tokens": tokens,
-                "model_dim": hidden,
-                "inter_dim": inter,
-                "experts": experts,
-                "topk": topk,
-                "a_fmt": a_fmt,
-                "w_fmt": w_fmt,
-            }
-        )
+        for alpha, limit in swiglu_variants():
+            jobs.append(
+                {
+                    "kernel_name": (
+                        f"mxfp6_moe_t{tokens}_d{hidden}_i{inter}_e{experts}_k{topk}"
+                        f"_{a_fmt}_{w_fmt}"
+                        + (f"_oai{alpha:g}_{limit:g}" if limit > 0.0 else "")
+                    ),
+                    "cu_num": cu_num,
+                    "tokens": tokens,
+                    "model_dim": hidden,
+                    "inter_dim": inter,
+                    "experts": experts,
+                    "topk": topk,
+                    "a_fmt": a_fmt,
+                    "w_fmt": w_fmt,
+                    "swiglu_alpha": alpha,
+                    "swiglu_limit": limit,
+                }
+            )
     return jobs
 
 
@@ -126,6 +153,8 @@ def compile_one_config(**job):
                 _weights(job, device),
                 torch.empty(T, K, dtype=torch.float32, device=device),
                 torch.empty(T, K, dtype=torch.int32, device=device),
+                swiglu_alpha=job["swiglu_alpha"],
+                swiglu_limit=job["swiglu_limit"],
             )
         result["compile_time"] = time.time() - started
     except Exception as error:  # noqa: BLE001
@@ -154,6 +183,12 @@ def main():
         help=f"tuned tables to replay, read as one table (sets {_ENV})",
     )
     parser.add_argument(
+        "--swiglu",
+        nargs="+",
+        metavar="ALPHA,LIMIT",
+        help=f"also replay every row with these SwiGLU-OAI activations (sets {_SWIGLU_ENV})",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="compile nothing; fail on any kernel the replay needs but the cache lacks",
@@ -161,6 +196,8 @@ def main():
     args = parser.parse_args()
     if args.csv:
         os.environ[_ENV] = os.pathsep.join(os.path.abspath(p) for p in args.csv)
+    if args.swiglu:
+        os.environ[_SWIGLU_ENV] = ";".join(args.swiglu)
     if args.check:
         # Every launch the replay reaches must load from the cache instead of compiling.
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
