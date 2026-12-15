@@ -22,6 +22,7 @@ instead of 24 B). Tests, one markdown table each:
 
 import argparse
 import dataclasses
+import inspect
 import itertools
 import math
 
@@ -99,6 +100,61 @@ def _rel(o, r):
     return d.max().item(), d.mean().item(), m.max().item()
 
 
+SWIGLUOAI = dict(alpha=1.702, limit=7.0)  # MiniMax-M3.1: swiglu_alpha / swiglu_limit
+
+
+def ref_act(h, inter, act):
+    """h [rows, 2I] fp32 (first half gate, second half up) -> the activation, fp32:
+    "silu" = silu(g) * u; "swigluoai" = the MiniMax M3.1 / HF _apply_gate formula."""
+    g, u = h[:, :inter], h[:, inter:]
+    if act == "silu":
+        return torch.nn.functional.silu(g) * u
+    g = g.clamp(max=SWIGLUOAI["limit"])
+    u = u.clamp(-SWIGLUOAI["limit"], SWIGLUOAI["limit"])
+    return g * torch.sigmoid(g * SWIGLUOAI["alpha"]) * (u + 1.0)
+
+
+def act_kwargs(act):
+    if act == "silu":
+        return {}
+    return dict(swiglu_alpha=SWIGLUOAI["alpha"], swiglu_limit=SWIGLUOAI["limit"])
+
+
+def run_torch_mx_act(x, ids, w, w1, w2, wfmt, afmt, act):
+    """base.run_torch_mx with the activation of `act`."""
+    inter = w2.shape[2]
+    xq = base._qd(x.float(), afmt).to(dtypes.bf16)
+    out = torch.zeros(x.shape[0], x.shape[1], device=x.device, dtype=dtypes.fp32)
+    for e in range(w1.shape[0]):
+        t, j = (ids == e).nonzero(as_tuple=True)
+        if len(t):
+            h = xq[t].float() @ base._qd(w1[e].float(), wfmt).t()
+            a = ref_act(h, inter, act)
+            y = base._qd(a.to(dtypes.bf16).float(), afmt) @ base._qd(w2[e].float(), wfmt).t()
+            out.index_add_(0, t, y.to(dtypes.bf16).float() * w[t, j][:, None])
+    return out.to(dtypes.bf16)
+
+
+def run_torch_bf16_act(x, ids, w, w1, w2, act):
+    """The unquantized bf16 MoE with the activation of `act`."""
+    inter = w2.shape[2]
+    out = torch.zeros(x.shape[0], x.shape[1], device=x.device, dtype=dtypes.fp32)
+    for e in range(w1.shape[0]):
+        t, j = (ids == e).nonzero(as_tuple=True)
+        if len(t):
+            a = ref_act((x[t] @ w1[e].t()).float(), inter, act)
+            out.index_add_(0, t, (a.to(dtypes.bf16) @ w2[e].t()).float() * w[t, j][:, None])
+    return out.to(dtypes.bf16)
+
+
+def _moe_inputs_act(tokens, hidden, inter, experts, topk, act):
+    w1, w2, x, ids, w = base._moe_inputs(tokens, hidden, inter, experts, topk)
+    if act != "silu":
+        # gate / up of std ~5: about 16% of each beyond the limit 7 (clamps are hit)
+        w1 = (w1.float() * 5.0).to(dtypes.bf16)
+    return w1, w2, x, ids, w
+
+
 def _weights_deq(w, e, wfmt="e2m1"):
     codes, sexp = q.quant_mx(w[e : e + 1], wfmt)
     if wfmt != "e2m1":
@@ -157,11 +213,30 @@ def test_e2m1_prepare(hidden, inter, experts, a_fmt, device="cpu"):
     }
 
 
+def test_swiglu_keeps_tuned_rows():
+    """Host only. The activation is not part of the tuned-config key: the MiniMax rows
+    (E=128 topk=4 H=6144 I=3072) serve swigluoai calls as they serve silu ones, and
+    the compiled stage-1 kernel is keyed on (alpha, limit)."""
+    params = inspect.signature(policy.select_config).parameters
+    assert not any("swiglu" in n or "act" in n for n in params), list(params)
+    gemm = inspect.signature(mk._get_compiled_gemm).parameters
+    assert "SWIGLU_ALPHA" in gemm and "SWIGLU_LIMIT" in gemm
+    rows = [
+        k
+        for k in policy._tuned_configs()
+        if k[3:7] == (6144, 3072, 128, 4) and k[8] == "e2m1"
+    ]
+    assert rows, "no tuned MiniMax row for E2M1 weights"
+    return {"MiniMax E2M1 tuned rows": len(rows)}
+
+
 # ---------------------------------------------------------------------------------
 # 2. the two stages on the kernels' own operands (GPU)
 # ---------------------------------------------------------------------------------
-def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", check=True):
-    w1, w2, x, ids, w = base._moe_inputs(tokens, hidden, inter, experts, topk)
+def test_e2m1_stages(
+    tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", check=True, act="silu"
+):
+    w1, w2, x, ids, w = _moe_inputs_act(tokens, hidden, inter, experts, topk, act)
     st = prepare_mxfp6_moe_weights(w1, w2, a_fmt=afmt, w_fmt=wfmt)
     config = policy.select_config(
         tokens=tokens,
@@ -197,6 +272,7 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
         h_layout="rows",
         ridx=ridx,
         texp=texp,
+        **act_kwargs(act),
     )
     mk.flydsl_mxfp6_moe_stage1(
         x_rows=xa,
@@ -209,6 +285,7 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
         **kw,
     )
     o = torch.empty(M, hidden, dtype=torch.bfloat16, device="cuda")
+    kw2 = {k: v for k, v in kw.items() if k not in act_kwargs(act)}
     mk.flydsl_mxfp6_moe_stage2(
         h_rows=ha,
         h_scales=hs,
@@ -216,7 +293,7 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
         w2_scales=st.w2_scales,
         out=o,
         config=config.stage2,
-        **kw,
+        **kw2,
     )
     torch.cuda.synchronize()
     xdeq = dequant_rows(xa, xs, afmt)  # the kernel's own x codes and scales
@@ -224,14 +301,15 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
     s1_eq = s1_n = 0
     s1 = [0.0, 0.0]
     s2 = [0.0, 0.0, 0.0]
-    n_rows = 0
+    n_rows = clamped = 0
     for e in range(experts):
         t, j = (ids == e).nonzero(as_tuple=True)
         if not len(t):
             continue
         rows = pos[t, j].long()
         h = xdeq[t] @ _weights_deq(w1, e, wfmt).t()  # fp32
-        a = torch.nn.functional.silu(h[:, :inter]) * h[:, inter:]
+        a = ref_act(h, inter, act)
+        clamped += (h[:, :inter] > 7.0).sum().item() + (h[:, inter:].abs() > 7.0).sum().item()
         aq = base.ref_quant_dequant(a, afmt)
         got = hdeq[rows]
         s1_eq += (got == aq).sum().item()
@@ -252,6 +330,8 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
     # from this fp32 reference's where the SwiGLU sits on a rounding boundary of the
     # MX grid or block scale (the epilogue's own SwiGLU / quantization arithmetic):
     # 98.5% equal (E2M3 A) / 96.8% (E4M3 A) with E2M3 weights as well as with E2M1
+    if act != "silu":
+        assert clamped, "the inputs never reach the clamps"
     if check:
         assert s1_frac > 0.96, f"stage 1: only {s1_frac:.4%} of h elements equal"
         assert s1_mean < 3e-2, f"stage 1: mean row ||h - ref||/||ref|| {s1_mean:.3e}"
@@ -261,6 +341,8 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
         "shape": f"E{experts} k{topk} H{hidden} I{inter}",
         "afmt": afmt,
         "wfmt": wfmt,
+        "act": act,
+        "clamped g/u": clamped,
         "s1 h codes equal": s1_frac,
         "s1 row relL2 mean": s1_mean,
         "s2 row relL2 max": s2[0],
@@ -272,21 +354,22 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt, wfmt="e2m1", ch
 # ---------------------------------------------------------------------------------
 # 3. the whole op
 # ---------------------------------------------------------------------------------
-def test_e2m1_moe(tokens, hidden, inter, experts, topk, afmt):
-    w1, w2, x, ids, w = base._moe_inputs(tokens, hidden, inter, experts, topk)
+def test_e2m1_moe(tokens, hidden, inter, experts, topk, afmt, act="silu"):
+    w1, w2, x, ids, w = _moe_inputs_act(tokens, hidden, inter, experts, topk, act)
     st = prepare_mxfp6_moe_weights(w1, w2, a_fmt=afmt, w_fmt="e2m1")
-    out = flydsl_mxfp6_moe(x, st, w, ids)
-    out2 = flydsl_mxfp6_moe(x, st, w, ids)
+    out = flydsl_mxfp6_moe(x, st, w, ids, **act_kwargs(act))
+    out2 = flydsl_mxfp6_moe(x, st, w, ids, **act_kwargs(act))
     assert torch.equal(out, out2), "not bitwise deterministic run to run"
-    ref = base.run_torch_mx(x, ids, w, w1, w2, "e2m1", afmt)
-    err, row, med = base._check_moe(out, ref, f"mxfp4w_moe e2m1/{afmt}: ")
-    bf = base.run_torch_bf16(x, ids, w, w1, w2).float()
+    ref = run_torch_mx_act(x, ids, w, w1, w2, "e2m1", afmt, act)
+    err, row, med = base._check_moe(out, ref, f"mxfp4w_moe e2m1/{afmt}/{act}: ")
+    bf = run_torch_bf16_act(x, ids, w, w1, w2, act).float()
     rel = ((out.float() - bf).norm() / bf.norm()).item()
     refrel = ((ref.float() - bf).norm() / bf.norm()).item()
     return {
         "tokens": tokens,
         "shape": f"E{experts} k{topk} H{hidden} I{inter}",
         "afmt": afmt,
+        "act": act,
         "frac outside rtol/atol": err,
         "max row rel_l2 vs ref": row,
         "median row rel_l2 vs ref": med,
@@ -322,6 +405,7 @@ def main():
         "of --small_afmt",
     )
     p.add_argument("--small_afmt", nargs="*", default=["e2m3", "e3m2", "e4m3"])
+    p.add_argument("--act", nargs="*", default=["silu", "swigluoai"])
     p.add_argument("--only", nargs="*", default=["prepare", "small", "stages", "moe"])
     a = p.parse_args()
     if "prepare" in a.only:
@@ -334,6 +418,8 @@ def main():
                 )
             ],
         )
+    if "prepare" in a.only:
+        summarize("tuned rows with swigluoai", [test_swiglu_keeps_tuned_rows()])
     if get_gfx_runtime() not in base.SUPPORTED_GFX:
         aiter.logger.warning("unsupported GPU, GPU tests skipped")
         return
@@ -341,31 +427,39 @@ def main():
         summarize(
             "e2m1 stages (small shapes)",
             [
-                test_e2m1_stages(t, h, i, e, k, af)
-                for (h, i, e, k, t), af in itertools.product(a.small, a.small_afmt)
+                test_e2m1_stages(t, h, i, e, k, af, act=ac)
+                for (h, i, e, k, t), af, ac in itertools.product(
+                    a.small, a.small_afmt, a.act
+                )
             ],
         )
         summarize(
             "e2m1 moe (small shapes)",
             [
-                test_e2m1_moe(t, h, i, e, k, af)
-                for (h, i, e, k, t), af in itertools.product(a.small, a.small_afmt)
+                test_e2m1_moe(t, h, i, e, k, af, act=ac)
+                for (h, i, e, k, t), af, ac in itertools.product(
+                    a.small, a.small_afmt, a.act
+                )
             ],
         )
     if "stages" in a.only:
         summarize(
             "e2m1 stages",
             [
-                test_e2m1_stages(t, h, i, e, k, af)
-                for (h, i, e, k), t, af in itertools.product(a.shape, a.tokens, a.afmt)
+                test_e2m1_stages(t, h, i, e, k, af, act=ac)
+                for (h, i, e, k), t, af, ac in itertools.product(
+                    a.shape, a.tokens, a.afmt, a.act
+                )
             ],
         )
     if "moe" in a.only:
         summarize(
             "e2m1 moe",
             [
-                test_e2m1_moe(t, h, i, e, k, af)
-                for (h, i, e, k), t, af in itertools.product(a.shape, a.tokens, a.afmt)
+                test_e2m1_moe(t, h, i, e, k, af, act=ac)
+                for (h, i, e, k), t, af, ac in itertools.product(
+                    a.shape, a.tokens, a.afmt, a.act
+                )
             ],
         )
 
