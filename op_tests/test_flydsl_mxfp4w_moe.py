@@ -177,7 +177,12 @@ def test_e2m1_stages(tokens, hidden, inter, experts, topk, afmt):
         gfx=get_gfx_runtime(),
     )
     # row-major h: the layout the references below unpack
-    config = dataclasses.replace(config, h_layout="rows")
+    # (the L2 warm is for the tile-step-major h only)
+    config = dataclasses.replace(
+        config,
+        h_layout="rows",
+        stage2=dataclasses.replace(config.stage2, warm=0),
+    )
     ridx, pos, texp, M = mk.flydsl_mxfp6_moe_route(ids, experts, config.route_m)
     xa, xs = mk.flydsl_mxfp6_moe_quant_rows(x, afmt)
     ha = torch.empty(M, inter * q.FORMATS[afmt][3] // 8, dtype=torch.uint8, device="cuda")
