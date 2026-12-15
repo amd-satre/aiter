@@ -495,7 +495,8 @@ def _run_mxscale(x, w: MxLinearWeight, out_dtype, config):
     cfg = config or pick_mxscale_config(M, w.out_features, K, _cu_num())
     rows = -(-M // max(32, cfg.tile_m)) * max(32, cfg.tile_m)
     a, a_scale = _quant_a_mxscale(x, w.a_fmt, rows)
-    out = torch.empty(M, w.out_features, dtype=out_dtype, device=x.device)
+    # the kernel takes M from A (padded to `rows`) and writes every row of its tiles
+    out = torch.empty(rows, w.out_features, dtype=out_dtype, device=x.device)
     flydsl_mxscale_preshuffle_gemm(
         a,
         w.w,
@@ -513,7 +514,7 @@ def _run_mxscale(x, w: MxLinearWeight, out_dtype, config):
         a_scale_layout="mfma_tile",
         b_scale_layout="mfma_tile",
     )
-    return out
+    return out[:M]
 
 
 def _run_mxfp8(x, w: MxLinearWeight, out_dtype):
