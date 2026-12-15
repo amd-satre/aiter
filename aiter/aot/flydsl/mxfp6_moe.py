@@ -114,7 +114,7 @@ def _weights(job: dict, device):
     from aiter.ops.flydsl.mxfp6_moe import Mxfp6MoeWeights, _layer_shapes
 
     E, H, I, a_fmt = job["experts"], job["model_dim"], job["inter_dim"], job["a_fmt"]
-    shapes, bn1, bn2 = _layer_shapes(E, H, I, a_fmt)
+    shapes, bn1, bn2 = _layer_shapes(E, H, I, a_fmt, job["w_fmt"])
     dtypes = (torch.uint8, torch.int32, torch.uint8, torch.int32)
     b1, s1, b2, s2 = (
         torch.empty(shape, dtype=dtype, device=device)
