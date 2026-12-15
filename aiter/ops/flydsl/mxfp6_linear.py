@@ -50,7 +50,6 @@ CPU-safe at import: the kernels are imported when a GPU call is made.
 from __future__ import annotations
 
 import functools
-import os
 from dataclasses import dataclass
 
 import torch
@@ -78,7 +77,7 @@ ROUTES = ("mxscale", "mxfp8", "moe_gemm")
 _ROUTE = {
     ("e2m1", "e2m3"): "mxscale",
     ("e4m3", "e2m3"): "mxscale",
-    ("e2m1", "e4m3"): "mxscale",  # fp8 A x fp4 B: not run on a GPU yet (see report)
+    ("e2m1", "e4m3"): "mxscale",  # fp8 A x fp4 B
     ("e4m3", "e4m3"): "mxfp8",
     ("e2m1", "e3m2"): "moe_gemm",
     ("e2m3", "e2m3"): "moe_gemm",
@@ -96,11 +95,6 @@ _ROUTE_PAIRS = {
 }
 _MXSCALE_DTYPE = {"e2m1": "fp4", "e2m3": "fp6", "e4m3": "fp8"}  # kernel's dtype names
 
-# the "A" quantizer of the mxscale route: "relayout" = flydsl_mxfp6_moe_quant_rows (the
-# MoE row quantizer, verified bit-exact against quant_mx) + torch re-layout; "fused" =
-# one kernel writing the mxscale layout (kernels/mxfp6_act_quant_mxscale.py)
-ACT_QUANT_ENV = "AITER_MX_LINEAR_ACT_QUANT"
-
 
 def mx_linear_supported(w_fmt: str, a_fmt: str, route: str | None = None) -> bool:
     """Whether a real kernel runs weights `w_fmt` x activations `a_fmt` (route None: the
@@ -110,151 +104,17 @@ def mx_linear_supported(w_fmt: str, a_fmt: str, route: str | None = None) -> boo
     return (w_fmt, a_fmt) in _ROUTE_PAIRS.get(route, ())
 
 
-# ---------------------------------------------------------------------------------
-# packing, decoding and the torch emulation (pure torch; the tests' reference)
-# ---------------------------------------------------------------------------------
-
-
-def _fmt_params(fmt: str):
-    """(max, mantissa bits, bias, bits) of an element format."""
-    return q.FORMATS[fmt] if fmt in q.FORMATS else q.W_ONLY_FORMATS[fmt]
-
-
-def unpack6(packed: torch.Tensor) -> torch.Tensor:
-    """Inverse of mxfp6_moe_quant.pack6: bytes [..., 3K/4] -> 6-bit codes uint8 [..., K]."""
-    b = packed.to(torch.int32).reshape(*packed.shape[:-1], -1, 3)
-    w = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
-    c = torch.stack([(w >> (6 * j)) & 0x3F for j in range(4)], -1)
-    return c.to(torch.uint8).reshape(*packed.shape[:-1], packed.shape[-1] * 4 // 3)
-
-
-def unpack4(packed: torch.Tensor) -> torch.Tensor:
-    """fp4x2 bytes [..., K/2] (even element in the low nibble) -> 4-bit codes [..., K]."""
-    p = packed.to(torch.uint8)
-    return torch.stack([p & 15, p >> 4], -1).reshape(*p.shape[:-1], p.shape[-1] * 2)
-
-
-def decode_codes(codes: torch.Tensor, fmt: str) -> torch.Tensor:
-    """Element codes (one per uint8: sign | exponent | mantissa) -> float32 values."""
-    _, mbits, bias, nbits = _fmt_params(fmt)
-    c = codes.to(torch.int32)
-    sign = (c >> (nbits - 1)) & 1
-    ef = (c >> mbits) & ((1 << (nbits - 1 - mbits)) - 1)
-    mf = (c & ((1 << mbits) - 1)).float()
-    sub = mf * 2.0 ** (1 - bias - mbits)
-    nrm = (1.0 + mf / 2**mbits) * torch.exp2(ef.float() - bias)
-    v = torch.where(ef == 0, sub, nrm)
-    return torch.where(sign == 1, -v, v)
-
-
-def weight_codes(w_packed: torch.Tensor, w_fmt: str) -> torch.Tensor:
-    """Stored weight bytes -> element codes [N, K] (uint8)."""
-    if w_fmt == "e2m1":
-        return unpack4(_as_u8(w_packed))
-    if w_fmt == "e4m3":
-        return _as_u8(w_packed)
-    return unpack6(_as_u8(w_packed))
-
-
-def dequant_weight(w_packed, w_scale, w_fmt: str) -> torch.Tensor:
-    """Stored weight -> float32 [N, K] (value * 2^(scale - 127)); e4m3 through the
-    float8 dtype (also codes the other formats' decode does not model: NaN)."""
-    if w_fmt == "e4m3":
-        v = _as_u8(w_packed).view(torch.float8_e4m3fn).float()
-    else:
-        v = decode_codes(weight_codes(w_packed, w_fmt), w_fmt)
-    sc = torch.exp2(_as_u8(w_scale).float() - 127.0).repeat_interleave(q.BLOCK, -1)
-    return v * sc
-
-
-def quant_dequant_act(x: torch.Tensor, a_fmt: str) -> torch.Tensor:
-    """The activation quantizer's numerics (RoundUp scale, RNE, clamp) as quant-dequant,
-    float32 [M, K]: mxfp6_moe_quant.quant_mx, which the GPU kernels are tested against."""
-    codes, sexp = q.quant_mx(x.float(), a_fmt)
-    if a_fmt == "e4m3":
-        v = codes.view(torch.float8_e4m3fn).float()
-    else:
-        v = decode_codes(codes, a_fmt)
-    sc = torch.exp2(sexp.float() - 127.0).repeat_interleave(q.BLOCK, -1)
-    return v * sc
-
-
-def emulate_mx_linear(x, w_packed, w_scale, w_fmt: str, a_fmt: str, bias=None):
-    """Torch reference of flydsl_mx_linear: quantize-dequantize x, dequantize W, fp32
-    matmul, bf16 output."""
-    y = quant_dequant_act(x, a_fmt) @ dequant_weight(w_packed, w_scale, w_fmt).t()
-    if bias is not None:
-        y = y + bias.float()
-    return y.to(torch.bfloat16)
-
-
 def _as_u8(t: torch.Tensor) -> torch.Tensor:
     return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
 
-# ---------------------------------------------------------------------------------
-# operand layouts of the mxscale kernel (pure torch; bit-identical to aiter.ops.shuffle)
-# ---------------------------------------------------------------------------------
-
-
-def shuffle_weight_16x16(w: torch.Tensor) -> torch.Tensor:
-    """[N, Kb] bytes (fp4x2 or fp8 as bytes) -> the 16x16 preshuffle the mxscale kernel's B
-    operand reads. Equals aiter.ops.shuffle.shuffle_weight(w, (16, 16)) (K block of 16
-    bytes, N lane 16: [N/16][Kb/32][2][16 n][16 B])."""
-    n, kb = w.shape
-    if n % 16 or kb % 32:
-        raise ValueError(
-            f"weight [{n}, {kb}] bytes: N % 16 and bytes-per-row % 32 needed"
-        )
-    return (
-        w.contiguous()
-        .view(n // 16, 16, kb // 32, 2, 16)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-        .view(n, kb)
-    )
-
-
-def shuffle_scale_mfma_tile(s: torch.Tensor, rows: int | None = None) -> torch.Tensor:
-    """Row-major E8M0 scales [R, C] (uint8) -> the mfma_tile layout, rows padded to a
-    multiple of `rows` (default 256) and columns to 8, pad value 0x7F (1.0). Equals
-    aiter.ops.shuffle.shuffle_scale(s) for rows=256."""
-    m, n = s.shape
-    rp = (m + (rows or 256) - 1) // (rows or 256) * (rows or 256)
-    cp = (n + 7) // 8 * 8
-    p = torch.full((rp, cp), 0x7F, dtype=torch.uint8, device=s.device)
-    p[:m, :n] = _as_u8(s)
-    return (
-        p.view(rp // 32, 2, 16, cp // 8, 2, 4)
-        .permute(0, 3, 5, 2, 4, 1)
-        .contiguous()
-        .view(rp, cp)
-    )
-
-
 def mfma_tile_scale_offset(row: int, kb: int, cols: int) -> int:
     """Byte offset of the scale of (row, K-block kb) in the mfma_tile layout of a scale
-    matrix with `cols` columns (a multiple of 8): the position shuffle_scale_mfma_tile
+    matrix with `cols` columns (a multiple of 8): the position aiter.ops.shuffle.shuffle_scale
     gives it. The arithmetic of kernels/mxfp6_act_quant_mxscale.py."""
     d0, d1, d2 = row // 32, (row // 16) % 2, row % 16
     d3, d4, d5 = kb // 8, (kb // 4) % 2, kb % 4
     return ((((d0 * (cols // 8) + d3) * 4 + d5) * 16 + d2) * 2 + d4) * 2 + d1
-
-
-def fp6_codes_to_mxscale_rows(packed_rows: torch.Tensor, k: int) -> torch.Tensor:
-    """Packed 6-bit rows [R, 3K/4] (pack6 order: the MoE "A" rows of
-    flydsl_mxfp6_moe_quant_rows) -> the mxscale fp6 A operand [R, K] bytes: per 32-element
-    block its 24 packed bytes + 8 zero pad bytes."""
-    r = packed_rows.shape[0]
-    return F.pad(packed_rows.reshape(r, k // 32, 24), (0, 8)).reshape(r, k)
-
-
-def moe_a_scales_to_rowmajor(s: torch.Tensor, k: int) -> torch.Tensor:
-    """The MoE "A" scales int32 [R, KQ, 4] (byte j of dword b of quad q = block
-    16q + 4j + b) -> row-major E8M0 bytes [R, K/32]."""
-    r, kq_, _ = s.shape
-    b = s.contiguous().view(torch.uint8).reshape(r, kq_, 4, 4)  # [q][b][j]
-    return b.permute(0, 1, 3, 2).reshape(r, kq_ * 16)[:, : k // 32].contiguous()
 
 
 # ---------------------------------------------------------------------------------
@@ -331,9 +191,11 @@ def _route_tables(m_tiles: int, tile_m: int, device_type: str, device_index):
 class MxLinearWeight:
     """One layer's weight in the layout of its route.
 
-    route "mxscale": w = shuffle_weight_16x16 of the stored bytes ([N, K/2] fp4x2 or [N, K]
-        fp8), w_scale = shuffle_scale_mfma_tile uint8 [N padded to 256, K/32 padded to 8].
-    route "mxfp8":   w = shuffle_weight_16x16 fp8 [N, K], w_scale uint8 [N, K/32] row-major.
+    route "mxscale": w = aiter.ops.shuffle.shuffle_weight(bytes, (16, 16)) of the stored bytes
+        ([N, K/2] fp4x2 or [N, K] fp8), w_scale = shuffle_scale uint8 [N padded to 256,
+        K/32 padded to 8].
+    route "mxfp8":   w = shuffle_weight(bytes, (16, 16)) fp8 [N, K], w_scale uint8 [N, K/32]
+        row-major.
     route "moe_gemm": w = fragments uint8 [1, N/slab, K/128, slab/16, 1536 (1024 for
         e2m1)], w_scale = int32 [1, N/16, KQ, 64] (mxfp6_moe_quant.preshuffle_b_packed).
     """
@@ -412,9 +274,11 @@ def prepare_mx_linear_weight(
         slab = stage_bn(n, a_fmt)
         frags, scales = q.preshuffle_b_packed(wb[None], sb[None], bn=slab, w_fmt=w_fmt)
         return MxLinearWeight(route, w_fmt, a_fmt, n, k, frags, scales, slab)
-    w = shuffle_weight_16x16(wb)
+    from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+
+    w = shuffle_weight(wb, (16, 16))
     if route == "mxscale":
-        s = shuffle_scale_mfma_tile(sb)
+        s = shuffle_scale(sb)
     else:  # mxfp8: raw row-major scales
         s = sb.contiguous()
     if w_fmt == "e4m3":
@@ -458,30 +322,23 @@ def _quant_a_mxscale(x: torch.Tensor, a_fmt: str, rows: int):
         return per_1x32_mx_quant_hip(
             x, quant_dtype=dtypes.fp8, shuffle=True, scale_type=dtypes.fp8_e8m0
         )
-    if os.environ.get(ACT_QUANT_ENV, "relayout") == "fused":
-        from .kernels.mxfp6_act_quant_mxscale import compile_mxfp6_act_quant_mxscale
-        from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+    # one kernel: the 6-bit codes in the mxscale operand layout + the mfma_tile scales
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
-        y = torch.empty(rows, K, dtype=torch.uint8, device=x.device)
-        cols = (K // 32 + 7) // 8 * 8
-        s = torch.empty(rows, cols, dtype=torch.uint8, device=x.device)
-        if rows != M:  # rows past M: finite codes (every fp6 code is) with scale 1.0
-            s.fill_(0x7F)
-        _run_compiled(
-            _compiled_act_quant(K, a_fmt, x.device.index or 0),
-            ptr_arg(x),
-            ptr_arg(y),
-            ptr_arg(s),
-            M,
-            current_stream_arg(x.device),
-        )
-        return y, s
-    from .mxfp6_moe_kernels import flydsl_mxfp6_moe_quant_rows
-
-    xp = x if rows == M else F.pad(x, (0, 0, 0, rows - M))
-    rows_q, s_q = flydsl_mxfp6_moe_quant_rows(xp, a_fmt)
-    y = fp6_codes_to_mxscale_rows(rows_q, K)
-    return y, shuffle_scale_mfma_tile(moe_a_scales_to_rowmajor(s_q, K), rows=32)
+    y = torch.empty(rows, K, dtype=torch.uint8, device=x.device)
+    cols = (K // 32 + 7) // 8 * 8
+    s = torch.empty(rows, cols, dtype=torch.uint8, device=x.device)
+    if rows != M:  # rows past M: finite codes (every fp6 code is) with scale 1.0
+        s.fill_(0x7F)
+    _run_compiled(
+        _compiled_act_quant(K, a_fmt, x.device.index or 0),
+        ptr_arg(x),
+        ptr_arg(y),
+        ptr_arg(s),
+        M,
+        current_stream_arg(x.device),
+    )
+    return y, s
 
 
 @functools.lru_cache(maxsize=256)
@@ -491,12 +348,28 @@ def _compiled_act_quant(K: int, fmt: str, dev: int):
     return compile_mxfp6_act_quant_mxscale(K, fmt)
 
 
+def _check_buffer_offsets(what: str, **nbytes: int) -> None:
+    """The GEMM kernels address their buffers with 32-bit byte offsets."""
+    for name, n in nbytes.items():
+        if n >= 2**32:
+            raise ValueError(
+                f"{what}: the {name} buffer is {n} bytes, over the 4 GiB the kernel can "
+                "address; split the call into fewer rows"
+            )
+
+
 def _run_mxscale(x, w: MxLinearWeight, out_dtype, config):
     from .mxscale_preshuffle_kernels import flydsl_mxscale_preshuffle_gemm
 
     M, K = x.shape
     cfg = config or pick_mxscale_config(M, w.out_features, K, _cu_num())
     rows = -(-M // max(32, cfg.tile_m)) * max(32, cfg.tile_m)
+    _check_buffer_offsets(
+        "mxscale GEMM",
+        A=rows * K,
+        weight=w.w.nbytes,
+        output=rows * w.out_features * torch.empty(0, dtype=out_dtype).element_size(),
+    )
     a, a_scale = _quant_a_mxscale(x, w.a_fmt, rows)
     # the kernel takes M from A (padded to `rows`) and writes every row of its tiles
     out = torch.empty(rows, w.out_features, dtype=out_dtype, device=x.device)
@@ -530,6 +403,9 @@ def _run_mxfp8(x, w: MxLinearWeight, out_dtype):
         x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
     )
     out = torch.empty(x.shape[0], w.out_features, dtype=out_dtype, device=x.device)
+    _check_buffer_offsets(
+        "MXFP8 GEMM", A=xq.nbytes, weight=w.w.nbytes, output=out.nbytes
+    )
     return run_gemm_a8w8_mxfp8_gfx950(xq, w.w, xs, w.w_scale, out)
 
 
